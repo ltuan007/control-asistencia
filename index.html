@@ -118,6 +118,7 @@ select.field{appearance:none; -webkit-appearance:none;}
 #confTitle{font-size:30px; font-weight:800; margin:0;}
 #confName{font-size:20px; margin:8px 0 2px;}
 #confTime{font-size:17px; color:var(--muted);}
+#confWarn{margin-top:12px; padding:10px 16px; border-radius:12px; background:rgba(127,29,29,.45); border:1px solid #b91c1c; color:#fca5a5; font-weight:700; font-size:16px; line-height:1.35;}
 
 /* ---------- Admin ---------- */
 #adminView{position:fixed; inset:0; background:var(--bg); z-index:60; display:flex; flex-direction:column;}
@@ -186,7 +187,10 @@ details.bulk summary{cursor:pointer; font-weight:600; font-size:15.5px;}
 <!-- ===== Kiosko ===== -->
 <div id="kioskView" class="hidden">
   <div class="k-header">
-    <div class="k-brand" id="empresaLabel"></div>
+    <div>
+      <div class="k-brand" id="empresaLabel"></div>
+      <div id="faceBadge" style="font-size:12px; font-weight:600; letter-spacing:.3px; padding-top:4px;"></div>
+    </div>
     <div class="k-clockwrap">
       <div id="clockTime">--:--</div>
       <div id="clockDate"></div>
@@ -238,6 +242,7 @@ details.bulk summary{cursor:pointer; font-weight:600; font-size:15.5px;}
     <h2 id="confTitle"></h2>
     <div id="confName"></div>
     <div id="confTime"></div>
+    <div id="confWarn" class="hidden"></div>
   </div>
 </div>
 
@@ -532,20 +537,40 @@ async function initFace(){
     FACE_OPTS = new faceapi.TinyFaceDetectorOptions({ inputSize:320, scoreThreshold:0.5 });
     FACE_READY = true; console.log("Reconocimiento facial listo.");
   }catch(e){ console.warn("initFace", e); FACE_READY=false; }
+  updateFaceBadge();
 }
+function updateFaceBadge(){
+  try{
+    const el = $("faceBadge"); if(!el) return;
+    const n = Object.keys(ROSTROS).length;
+    if (FACE_READY && n > 0){ el.textContent = "🟢 Verificación facial activa (" + n + ")"; el.style.color = "#4ade80"; }
+    else if (FACE_READY)     { el.textContent = "🟡 Facial listo, sin huellas cargadas"; el.style.color = "#fcd34d"; }
+    else                     { el.textContent = "🔴 Verificación facial INACTIVA"; el.style.color = "#f87171"; }
+  }catch(e){}
+}
+// Reintenta la detección hasta 3 veces (~1s) y se queda con la MEJOR distancia.
+// status: off | noenrol | nocam | noface | mismatch | ok | err   (solo uso local; al central van matchDist+sospechoso)
 async function computeFaceMatch(person){
   try{
-    if(!FACE_READY || !window.faceapi) return {};
+    if(!FACE_READY || !window.faceapi) return { status:"off" };
     const ref = (person.id && ROSTROS_ID[person.id]) || ROSTROS[normNom(person.nombre)];
-    if(!ref || !ref.length) return {};                        // no enrolado → sin dato
-    const v = $("camVideo"); if(!v || !v.srcObject) return {};
-    const det = await faceapi.detectSingleFace(v, FACE_OPTS).withFaceLandmarks().withFaceDescriptor();
-    if(!det) return { matchDist:"", sospechoso:true };          // no detectó cara → marca sospechosa
-    const dist = faceapi.euclideanDistance(det.descriptor, Float32Array.from(ref));
-    return { matchDist:+dist.toFixed(3), sospechoso: dist > FACE_TH };
-  }catch(e){ return {}; }
+    if(!ref || !ref.length) return { status:"noenrol" };       // no enrolado → sin dato
+    const v = $("camVideo"); if(!v || !v.srcObject) return { status:"nocam" };
+    let best = null;
+    for (let i = 0; i < 3; i++){
+      const det = await faceapi.detectSingleFace(v, FACE_OPTS).withFaceLandmarks().withFaceDescriptor();
+      if (det){
+        const dist = faceapi.euclideanDistance(det.descriptor, Float32Array.from(ref));
+        if (best === null || dist < best) best = dist;
+        if (best <= FACE_TH) break;                            // coincide → no seguir
+      }
+      if (i < 2) await new Promise(r => setTimeout(r, 350));   // pequeña pausa y reintento
+    }
+    if (best === null) return { matchDist:"", sospechoso:true, status:"noface" }; // nunca detectó cara
+    return { matchDist:+best.toFixed(3), sospechoso: best > FACE_TH, status: (best > FACE_TH ? "mismatch" : "ok") };
+  }catch(e){ return { status:"err" }; }
 }
-(function loadFaceApi(){ try{ var s=document.createElement("script"); s.src="https://cdn.jsdelivr.net/npm/@vladmandic/face-api/dist/face-api.js"; s.onload=initFace; s.onerror=function(){console.warn("face-api no cargó");}; document.head.appendChild(s); }catch(e){} })();
+(function loadFaceApi(){ try{ var s=document.createElement("script"); s.src="https://cdn.jsdelivr.net/npm/@vladmandic/face-api/dist/face-api.js"; s.onload=initFace; s.onerror=function(){console.warn("face-api no cargó"); updateFaceBadge();}; document.head.appendChild(s); }catch(e){} })();
 
 async function cargarEmpleados() {
   try {
@@ -558,6 +583,7 @@ async function cargarEmpleados() {
         if (rr && rr.ok && Array.isArray(rr.rostros)) {
           ROSTROS = {}; ROSTROS_ID = {};
           rr.rostros.forEach(function(x){ if (x.rostro && x.rostro.length) { ROSTROS[normNom(x.nombre)] = x.rostro; if (x.id) ROSTROS_ID[x.id] = x.rostro; } });
+          updateFaceBadge();
         }
       } catch (e) { /* sin rostros: el matching queda inactivo, no afecta el checado */ }
       DB.settings.empSync = Date.now();
@@ -923,18 +949,28 @@ async function mark(tipo) {
     .catch(() => encolar(payload));
   const d = new Date(now);
   const isIn = tipo === "entrada";
+  const faceWarn = (face.status === "mismatch" || face.status === "noface");
   if (fotoData) {
     $("confPhoto").src = fotoData;
+    $("confPhoto").style.border = faceWarn ? "3px solid #b91c1c" : "";
     show("confPhoto"); hide("confIcon");
   } else {
     hide("confPhoto"); show("confIcon");
   }
-  $("confIcon").style.background = isIn ? "#14532d" : "#713f12";
-  $("confIcon").textContent = "✓";
-  $("confTitle").textContent = isIn ? "Entrada registrada" : "Salida registrada";
-  $("confTitle").style.color = isIn ? "#86efac" : "#fcd34d";
+  $("confIcon").style.background = faceWarn ? "#7f1d1d" : (isIn ? "#14532d" : "#713f12");
+  $("confIcon").textContent = faceWarn ? "⚠" : "✓";
+  $("confTitle").textContent = (isIn ? "Entrada registrada" : "Salida registrada") + (faceWarn ? " · SIN VERIFICAR" : "");
+  $("confTitle").style.color = faceWarn ? "#fca5a5" : (isIn ? "#86efac" : "#fcd34d");
   $("confName").textContent = actionPerson.nombre;
   $("confTime").textContent = fmtFecha(d) + " · " + fmtHora(d) + " · " + DB.settings.ubicacion + (geo ? " · 📍" : "");
+  if (faceWarn) {
+    $("confWarn").textContent = (face.status === "noface"
+      ? "⚠️ No se detectó tu rostro. Mira de frente a la cámara al marcar."
+      : "⚠️ Tu rostro NO coincide con el registrado.") + " Este evento se reporta a RRHH.";
+    show("confWarn");
+  } else {
+    hide("confWarn");
+  }
   closeAction();
   show("confirmOverlay");
   setTimeout(() => {
@@ -942,7 +978,7 @@ async function mark(tipo) {
     $("searchBox").value = "";
     renderKiosk();
     marking = false;
-  }, 2500);
+  }, faceWarn ? 4500 : 2500);
 }
 $("btnEntrada").addEventListener("click", () => mark("entrada"));
 $("btnSalida").addEventListener("click", () => mark("salida"));
